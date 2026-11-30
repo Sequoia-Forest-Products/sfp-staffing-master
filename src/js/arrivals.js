@@ -29,6 +29,10 @@ const ARRIVALS_CSS=`<style>
   .ar-tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:var(--bg);color:var(--muted);margin-left:6px}
   .ar-empty{background:var(--surface);border:1px dashed var(--border);border-radius:6px;padding:20px;text-align:center;color:var(--muted);font-size:13px}
   .ar-table-wrap{overflow-x:auto}
+  .ar-rcpts{display:flex;gap:6px;flex-wrap:wrap}
+  .ar-rcpt{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:3px 4px 3px 10px;border:1px solid var(--border);border-radius:14px;background:var(--surface);color:var(--text)}
+  .ar-rcpt button{border:none;background:none;color:var(--muted);cursor:pointer;font-size:14px;line-height:1;padding:0 4px}
+  .ar-bar input[type=email]{font-family:var(--font);font-size:12px;padding:5px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);min-width:220px}
   .ar-note{font-size:12px;color:var(--muted);line-height:1.5;margin-top:10px}
 </style>`;
 
@@ -77,6 +81,55 @@ async function arrivalsUpload(input){
   }
 }
 
+// ---- the 6 AM email's recipients ----
+
+async function arrivalsSaveRecipients(list){
+  try{
+    const res=await fetch('/api/arrivals',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'setRecipients',recipients:list})});
+    let json=null; try{json=await res.json();}catch(e){}
+    if(!res.ok||!json||json.ok===false) throw new Error((json&&json.error)||('Save failed ('+res.status+')'));
+    if(state.arrivals) state.arrivals.emailRecipients=json.emailRecipients;
+    toast('Morning email recipients saved','success');
+  }catch(err){ toast(err.message,'error'); }
+  render();
+}
+
+function arrivalsCurrentRecipients(){
+  const r=state.arrivals&&state.arrivals.emailRecipients;
+  return r&&Array.isArray(r.list)?r.list.slice():[];
+}
+
+function arrivalsAddRecipient(){
+  const el=document.getElementById('arRecipientInput');
+  const v=String(el&&el.value||'').trim().toLowerCase();
+  if(!v) return;
+  if(!/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(v)){toast('Enter one email address','error');return;}
+  const list=arrivalsCurrentRecipients();
+  if(list.includes(v)){toast(v+' is already on the list','error');return;}
+  list.push(v);
+  arrivalsSaveRecipients(list);
+}
+
+function arrivalsRemoveRecipient(addr){
+  const list=arrivalsCurrentRecipients().filter(x=>x!==addr);
+  if(!list.length&&!confirm('Remove the last recipient? The morning email will stop until someone is added.')) return;
+  arrivalsSaveRecipients(list);
+}
+
+function arrivalsRecipientsBlock(r){
+  const list=(r&&r.list)||[];
+  const chips=list.length
+    ? list.map(a=>`<span class="ar-rcpt">${esc(a)}<button title="Remove" onclick="arrivalsRemoveRecipient('${jsStr(a)}')">×</button></span>`).join('')
+    : '<span style="color:#c0392b;font-size:12px">Nobody — the morning email is off.</span>';
+  return `<div class="ar-sec"><h3>Morning email <span class="c">(6:00 AM, once the day's report is in)</span></h3>
+    <div class="ar-rcpts">${chips}</div>
+    <div class="ar-bar" style="margin-top:8px">
+      <input id="arRecipientInput" type="email" placeholder="name@sequoiafp.com" onkeydown="if(event.key==='Enter')arrivalsAddRecipient()">
+      <button class="btn btn-outline btn-sm" onclick="arrivalsAddRecipient()">Add</button>
+    </div></div>`;
+}
+
 // ---- render ----
 
 const arTime=v=>v?esc(fmtTime(v)||v):'—';
@@ -116,7 +169,7 @@ function renderArrivalsTab(){
 
   if(!data.arrivals){
     return ARRIVALS_CSS+head+bar+`<div class="ar-empty">No arrival report for ${esc(fmtDate(date))}.
-      BBSI sends it at about 5:45 AM; it can also be uploaded with the button above.</div>`;
+      BBSI sends it at about 5:45 AM; it can also be uploaded with the button above.</div>`+arrivalsRecipientsBlock(data.emailRecipients);
   }
 
   const a=data.arrivals, r=data.report||{};
@@ -168,5 +221,6 @@ function renderArrivalsTab(){
     <div class="ar-sec"><h3>Late <span class="c">(${c.late})</span></h3>${late}</div>
     <div class="ar-sec"><h3>Clocked in <span class="c">(${c.here})</span></h3>${here}</div>
     ${notDue}
-    ${noStart}`;
+    ${noStart}
+    ${arrivalsRecipientsBlock(data.emailRecipients)}`;
 }

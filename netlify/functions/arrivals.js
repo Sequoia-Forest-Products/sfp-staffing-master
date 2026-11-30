@@ -3,6 +3,8 @@
 //   GET ?date=YYYY-MM-DD     that morning's report, classified against the
 //                            roster (default: today, Pacific), plus the dates
 //                            that have a report
+//   POST {action:'setRecipients', recipients:[...]}
+//                            who gets the 6 AM email (arrival-email-lib.js)
 //   POST {action:'upload', fileName, fileBase64}
 //                            store an EE Arrival Report by hand. The date comes
 //                            from the file; a later upload for the same date
@@ -30,16 +32,22 @@ function decodeBase64(fileBase64) {
   return buf;
 }
 
+async function emailRecipients(db) {
+  const { EMAIL_CONFIG } = require('./arrival-email-lib');
+  const saved = db.fetchArrivalEmailRecipients ? await db.fetchArrivalEmailRecipients() : null;
+  return { list: saved || EMAIL_CONFIG.defaultRecipients, isDefault: !saved };
+}
+
 async function view(db, date) {
-  const [report, employees, dates] = await Promise.all([
-    db.fetchArrivalReport(date), db.fetchArrivalRoster(), db.fetchArrivalDates()
+  const [report, employees, dates, recipients] = await Promise.all([
+    db.fetchArrivalReport(date), db.fetchArrivalRoster(), db.fetchArrivalDates(), emailRecipients(db)
   ]);
   const meta = report ? {
     source: report.source, fileName: report.file_name, receivedAt: report.received_at,
     uploadedBy: report.uploaded_by, importedAt: report.imported_at
   } : null;
   return {
-    date, dates, today: todayPacific(), report: meta,
+    date, dates, today: todayPacific(), report: meta, emailRecipients: recipients,
     arrivals: report ? classifyArrivals({ report, employees, date }) : null
   };
 }
@@ -54,7 +62,17 @@ async function handle(event, { db = require('./arrival-db'), session } = {}) {
 
   let body;
   try { body = JSON.parse(event.body || '{}'); } catch { return fail(400, 'Request body is not valid JSON.'); }
-  if (body.action !== 'upload') return fail(400, `Unknown action ${JSON.stringify(body.action)}. Expected: upload.`);
+  if (body.action === 'setRecipients') {
+    const { isEmail } = require('./arrival-email-lib');
+    if (!Array.isArray(body.recipients)) return fail(400, 'recipients must be a list of email addresses.');
+    const list = [...new Set(body.recipients.map(r => String(r || '').trim().toLowerCase()).filter(Boolean))];
+    const bad = list.filter(r => !isEmail(r));
+    if (bad.length) return fail(400, `Not an email address: ${bad.join(', ')}`);
+    if (list.length > 25) return fail(400, 'At most 25 recipients.');
+    await db.saveArrivalEmailRecipients(list);
+    return ok({ emailRecipients: { list, isDefault: false } });
+  }
+  if (body.action !== 'upload') return fail(400, `Unknown action ${JSON.stringify(body.action)}. Expected: upload or setRecipients.`);
 
   try {
     const buf = decodeBase64(body.fileBase64);

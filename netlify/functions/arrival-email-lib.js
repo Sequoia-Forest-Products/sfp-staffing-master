@@ -26,9 +26,10 @@ const EMAIL_CONFIG = {
   // Mon–Thu: the mill's production days. A missing report on a maintenance
   // day is not worth an email.
   noReportDays: [1, 2, 3, 4],
-  recipients: String(process.env.ARRIVAL_EMAIL_TO ||
-    'peter.stroble@sequoiafp.com,tony.griffith@sequoiafp.com,cyle.coburn@sequoiafp.com')
-    .split(',').map(s => s.trim()).filter(Boolean),
+  // Used only until somebody saves a list on the Arrivals tab (settings row
+  // 'arrivalEmail'). Once saved, that list is the list — including an empty
+  // one, which stops the email.
+  defaultRecipients: ['tony.griffith@sequoiafp.com', 'cyle.coburn@sequoiafp.com'],
   link: (process.env.OT_REPORT_LINK || 'https://seq-staffing.netlify.app/app.html')
 };
 
@@ -121,6 +122,7 @@ function defaultDeps() {
     fetchRoster: db.fetchArrivalRoster,
     claim: db.claimArrivalEmail,
     hasClaim: db.hasArrivalEmailClaim,
+    fetchRecipients: db.fetchArrivalEmailRecipients,
     sendEmail: (to, subject, html) => require('./send-ot-email').sendEmail(to, subject, html)
   };
 }
@@ -129,29 +131,33 @@ async function runArrivalEmail({ now = new Date(), deps = {}, config = EMAIL_CON
   const d = { ...defaultDeps(), ...deps };
   const { date, minutes } = pacificNow(now);
   if (minutes < toMins(config.sendAfter)) return { status: 'too_early', date };
-  if (!config.recipients.length) return { status: 'no_recipients', date };
+  const saved = d.fetchRecipients ? await d.fetchRecipients() : null;
+  const recipients = saved || config.defaultRecipients || [];
+  if (!recipients.length) return { status: 'no_recipients', date };
 
   if (await d.hasClaim(date, 'report')) return { status: 'already_sent', date };
 
   const report = await d.fetchReport(date);
   if (report) {
-    if (!(await d.claim(date, 'report', config.recipients))) return { status: 'already_sent', date };
+    if (!(await d.claim(date, 'report', recipients))) return { status: 'already_sent', date };
     const a = classifyArrivals({ report, employees: await d.fetchRoster(), date });
     const { subject, html } = composeArrivalEmail(a);
-    await d.sendEmail(config.recipients.join(', '), subject, html);
+    await d.sendEmail(recipients.join(', '), subject, html);
     log(`Arrivals email sent for ${date}: ${subject}`);
     return { status: 'sent', date, subject };
   }
 
   const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
   if (importConfigured && minutes >= toMins(config.noReportAfter) && config.noReportDays.includes(weekday)) {
-    if (!(await d.claim(date, 'no_report', config.recipients))) return { status: 'waiting', date };
+    if (!(await d.claim(date, 'no_report', recipients))) return { status: 'waiting', date };
     const { subject, html } = composeNoReportEmail(date);
-    await d.sendEmail(config.recipients.join(', '), subject, html);
+    await d.sendEmail(recipients.join(', '), subject, html);
     log(`Arrivals email: no report for ${date} by ${config.noReportAfter}`);
     return { status: 'sent_no_report', date };
   }
   return { status: 'waiting', date };
 }
 
-module.exports = { EMAIL_CONFIG, pacificNow, composeArrivalEmail, composeNoReportEmail, runArrivalEmail };
+const isEmail = s => /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(String(s || '').trim());
+
+module.exports = { isEmail, EMAIL_CONFIG, pacificNow, composeArrivalEmail, composeNoReportEmail, runArrivalEmail };

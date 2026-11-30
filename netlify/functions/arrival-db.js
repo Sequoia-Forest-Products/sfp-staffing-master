@@ -63,7 +63,34 @@ async function hasArrivalEmailClaim(date, kind) {
   return r.length > 0;
 }
 
+// The 6 AM email's recipients: the settings row 'arrivalEmail', value
+// {"recipients": [...]}. Null when there is no row yet, so the caller can tell
+// "never set" (use the default) from "set to nobody".
+const SETTINGS_KEY = 'arrivalEmail';
+
+async function fetchArrivalEmailRecipients() {
+  const r = await rows('GET', `settings?key=eq.${SETTINGS_KEY}&select=id,value`);
+  if (!r.length) return null;
+  let v = r[0].value;
+  if (typeof v === 'string') { try { v = JSON.parse(v); } catch { v = null; } }
+  return Array.isArray(v && v.recipients) ? v.recipients : null;
+}
+
+async function saveArrivalEmailRecipients(recipients) {
+  const value = { recipients };   // jsonb object; the reader also accepts the string form other keys use
+  const now = new Date().toISOString();
+  const existing = await rows('GET', `settings?key=eq.${SETTINGS_KEY}&select=id`);
+  if (existing.length) {
+    await request('PATCH', `settings?id=eq.${enc(existing[0].id)}`, { body: { value, updated_at: now } });
+  } else {
+    await request('POST', 'settings', { body: [{ key: SETTINGS_KEY, value, updated_at: now }] });
+  }
+  return recipients;
+}
+
 module.exports = {
+  fetchArrivalEmailRecipients,
+  saveArrivalEmailRecipients,
   claimArrivalEmail,
   hasArrivalEmailClaim,
   ROSTER_COLUMNS,
