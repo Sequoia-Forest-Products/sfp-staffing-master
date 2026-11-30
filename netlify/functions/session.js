@@ -38,6 +38,7 @@ const SCRIPT_MODULES = [
   'overtime.js',
   'settings-tab.js',
   'alerts.js',
+  'arrivals.js',
   'bootstrap.js'
 ];
 

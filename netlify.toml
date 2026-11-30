@@ -58,6 +58,17 @@
 # To bring it back: set that variable and restore the two schedule lines
 # ("15 * * * *" and "0 19 * * *").
 
+# Morning arrivals — BBSI's EE Arrival Report, sent ~5:45 AM Pacific.
+#
+# Every 10 minutes from 13:00 to 16:50 UTC: 5:00–8:50 AM Pacific in winter,
+# 6:00–9:50 AM in summer, so the report is picked up within minutes either way.
+# Reads the "arrival import" Gmail label on info@ (ARRIVAL_IMAP_LABEL) with the
+# payroll ingest's IMAP credentials. Idempotent, and unlike the payroll file
+# this report carries its own date, so nothing is inferred from the email.
+# Until the Gmail filter exists it logs "not set up" and writes nothing.
+[functions."arrival-ingest"]
+  schedule = "*/10 13-16 * * *"
+
 # Alerts — every hour at :20, five minutes after the ingest's :15.
 #
 # Re-evaluates every condition on the Alerts tab: new employee numbers,
