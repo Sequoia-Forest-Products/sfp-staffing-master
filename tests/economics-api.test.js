@@ -752,3 +752,64 @@ test('READING before the migration is an empty list, not an error', async (t) =>
   assert.strictEqual(json(res).historyMissing, true);
   assert.match(json(res).note, /SCHEMA_ECONOMICS_HISTORY\.sql/);
 });
+
+// ---------------------------------------------------------------------------
+// adding and removing seats — one at a time (SCHEMA_ECONOMICS_SEATS.sql)
+// ---------------------------------------------------------------------------
+
+function rpcStub(t, { error } = {}) {
+  const real = global.fetch;
+  t.after(() => { global.fetch = real; });
+  const rpc = [];
+  global.fetch = async (url, opts = {}) => {
+    const u = decodeURIComponent(String(url));
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    if (/\/rpc\//.test(u)) {
+      rpc.push({ fn: u.slice(u.indexOf('/rpc/') + 5), body });
+      if (error) return { ok: false, status: 400, text: async () => error, json: async () => ({ message: error }) };
+      const row = { id: '11111111-1111-4111-8111-111111111111', num: 7, section: body.p_section || 'Green Chain',
+        seat: body.p_seat || 'Old Seat', max_wage: body.p_max_wage ?? null, employee_id: null };
+      return { ok: true, status: 200, json: async () => row, text: async () => JSON.stringify(row) };
+    }
+    return { ok: true, status: 200, json: async () => [], text: async () => '[]' };
+  };
+  return rpc;
+}
+
+test('POST addSeat calls economics_add_seat once, with the caller recorded', async (t) => {
+  const rpc = rpcStub(t);
+  const res = await call('POST', { action: 'addSeat', section: ' Green Chain ', seat: 'GC2 FT Puller 4', maxWage: '$22.00' });
+  assert.strictEqual(res.statusCode, 200);
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].fn, 'economics_add_seat');
+  assert.deepStrictEqual(rpc[0].body, { p_section: 'Green Chain', p_seat: 'GC2 FT Puller 4', p_max_wage: 22, p_changed_by: CALLER });
+  assert.strictEqual(JSON.parse(res.body).seat.seat, 'GC2 FT Puller 4');
+});
+
+test('POST addSeat refuses a missing title or a rate that is not hourly', async (t) => {
+  const rpc = rpcStub(t);
+  assert.strictEqual((await call('POST', { action: 'addSeat', section: 'Green Chain', seat: ' ' })).statusCode, 400);
+  assert.strictEqual((await call('POST', { action: 'addSeat', section: 'Green Chain', seat: 'X', maxWage: '45000' })).statusCode, 400);
+  assert.strictEqual(rpc.length, 0, 'nothing reached the database');
+});
+
+test('POST removeSeat passes the database refusal for an occupied seat through as a 400', async (t) => {
+  const rpc = rpcStub(t, { error: '{"message":"economics_remove_seat: the seat is occupied — vacate it first"}' });
+  const res = await call('POST', { action: 'removeSeat', id: '11111111-1111-4111-8111-111111111111' });
+  assert.strictEqual(res.statusCode, 400);
+  assert.match(JSON.parse(res.body).error, /vacate it first/);
+  assert.strictEqual(rpc[0].fn, 'economics_remove_seat');
+});
+
+test('a bulk POST is still refused', async (t) => {
+  const rpc = rpcStub(t);
+  assert.strictEqual((await call('POST', { rows: [{ seat: 'x' }] })).statusCode, 405);
+  assert.strictEqual(rpc.length, 0);
+});
+
+test('the schema file revokes the seat functions from anon and authenticated', () => {
+  const sql = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'SCHEMA_ECONOMICS_SEATS.sql'), 'utf8');
+  assert.match(sql, /REVOKE ALL ON FUNCTION public\.economics_add_seat[^;]+FROM PUBLIC, anon, authenticated/);
+  assert.match(sql, /REVOKE ALL ON FUNCTION public\.economics_remove_seat[^;]+FROM PUBLIC, anon, authenticated/);
+  assert.match(sql, /the seat is occupied — vacate it first/);
+});

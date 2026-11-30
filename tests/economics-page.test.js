@@ -42,7 +42,8 @@ const SEATS = [
 const ROSTER = [
   { id: 'h1', name: 'Ana Reyes', status: 'Active', payType: 'Hourly', wage: 36.00 },
   { id: 'h2', name: 'Bo Tran',   status: 'Active', payType: 'Hourly', wage: 33.25 },
-  { id: 'h3', name: 'Unseated Person', status: 'Active', payType: 'Hourly', wage: 21.00 },
+  { id: 'h3', name: 'Unseated Person', status: 'Active', payType: 'Hourly', wage: 21.00, costClass: 'Manufacturing' },
+  { id: 'h4', name: 'Office Hourly', status: 'Active', payType: 'Hourly', wage: 22.00, costClass: 'SG&A' },
   // A LEFTOVER NUMERIC RATE, on purpose. A blank wage exercises the NaN path and
   // proves nothing about the salaried guard. The interesting case is this one:
   // somebody flipped to Salaried while BBSI's last rate is still in the column,
@@ -279,6 +280,7 @@ test('active hourly people in no seat are listed; inactive and salaried are not'
   assert.match(tail, /Unseated Person/);
   assert.ok(!tail.includes('Inactive Person'), 'inactive people are not unbudgeted headcount');
   assert.ok(!tail.includes('Sal Aried'), 'the plan is a plan for hourly seats');
+  assert.ok(!tail.includes('Office Hourly'), 'an hourly office (SG&A) person is not a missing mill seat');
 });
 
 // ---------------------------------------------------------------------------
@@ -293,9 +295,10 @@ test('two things are editable per seat: the assignment and the position rate', a
   assert.match(html, /econAssign\('e1'/);
   assert.match(html, /econSaveMax\('e1'/);
   assert.ok(!/saveEconomics/.test(html), 'no whole-table save');
-  // The SHAPE of the plan is still not editable here: no input bound to a
-  // seat's number, section or title. Adding or retitling a seat changes what
-  // the plan is rather than what it budgets.
+  // An existing seat's number, section and title are still not editable here:
+  // no input binds to them. The plan's SIZE can change since 2026-11-30, but
+  // only by adding or removing ONE seat (econAddSeat / econRemoveSeat), never by
+  // editing a seat's shape in place.
   assert.ok(!/\.seat\s*=|\.section\s*=|\.num\s*=/.test(html));
   // The prose that used to say so was removed on 2026-09-15 at the owner's
   // request, so the rule is asserted against the markup instead: the only
@@ -303,10 +306,11 @@ test('two things are editable per seat: the assignment and the position rate', a
   // Everything else a seat row wires up is local — a draft value or a toggle.
   const handlers = new Set((html.match(/on(?:change|click|input)="([a-zA-Z]+)/g) || [])
     .map(m => m.slice(m.indexOf('"') + 1)));
-  const saving = [...handlers].filter(h => /save|assign|set/i.test(h) && h !== 'econMaxSet');
-  assert.deepStrictEqual(saving.sort(), ['econAssign', 'econSaveMax', 'econSetBurden', 'econSetMhr'],
+  const saving = [...handlers].filter(h => /save|assign|set|add|remove/i.test(h) && h !== 'econMaxSet');
+  assert.deepStrictEqual(saving.sort(), ['econAddSeat', 'econAssign', 'econRemoveSeat', 'econSaveMax', 'econSetBurden', 'econSetMhr'],
     'something new on this page writes to the server');
   for (const h of handlers) {
+    if (h === 'econAddSeat' || h === 'econRemoveSeat') continue;   // one seat at a time, by design
     assert.ok(!/seat|section|title|num/i.test(h),
       h + ' touches the shape of the plan — that is set in the database, not here');
   }
@@ -384,7 +388,8 @@ const patches = (ctx) => ctx.__calls.filter(c => c.method === 'PATCH');
 
 // The seat selects, in render order — which is SEATS order, because the page
 // groups by section and the fixture's sections are already contiguous.
-const selects = (html) => html.match(/<select[\s\S]*?<\/select>/g) || [];
+// The seat dropdowns only — the Add-a-seat form has its own section picker.
+const selects = (html) => (html.match(/<select[\s\S]*?<\/select>/g) || []).filter(s => /econAssign\(/.test(s));
 
 test('assigning sends one PATCH naming one seat and one person, by id', async () => {
   const ctx = await loaded();
@@ -865,4 +870,43 @@ test('a salary of zero or nonsense is no rate, not a rate of zero', async () => 
     const ctx = withSalary(await loaded(), bad);
     assert.strictEqual(ctx.econRateFor('s1').rate, null, `annualSalary ${JSON.stringify(bad)}`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// a seat still held by somebody who has left (2026-11-30)
+// ---------------------------------------------------------------------------
+
+test('a seat held by somebody no longer active counts as vacant and costs nothing', async () => {
+  const seats = SEATS.map(x => x.id === 'e2' ? { ...x, employeeId: 'x1', name: 'Inactive Person', occupantStatus: 'Inactive' } : x);
+  const ctx = await loaded({ seats });
+  const html = ctx.renderEconomics();
+  // Utility 1 is vacant, and Millwright 2's occupant has left.
+  assert.match(html, /2 vacant/);
+  assert.match(html, /still held by somebody no longer active/);
+  assert.match(html, /Millwright 2 → Inactive Person/);
+  // Crew cost: only Ana is priced (the salaried fixture has no salary on file,
+  // so no rate) — and not the departed person, whose $20 is on the roster.
+  assert.strictEqual(ctx.econCrew().priced, 1);
+  assert.strictEqual(ctx.econCrew().totalWage, 36);
+  assert.match(html, /left — vacant/);
+});
+
+test('a vacant seat offers remove; an occupied one does not', async () => {
+  const ctx = await loaded();
+  const html = ctx.renderEconomics();
+  assert.match(html, /econRemoveSeat\('e3','Utility 1'\)/);
+  assert.ok(!/econRemoveSeat\('e1'/.test(html), 'an occupied seat cannot be removed from the page');
+  assert.ok(!/econRemoveSeat\('e5'/.test(html), 'an unlinked seat is not offered for removal');
+  assert.match(html, /onclick="econAddSeat\(\)"/);
+});
+
+test('adding a seat is one POST naming one seat', async () => {
+  const ctx = await loaded();
+  ctx.document.getElementById('econAddSection').value = 'Yard';
+  ctx.document.getElementById('econAddSeat').value = 'Utility 4';
+  ctx.document.getElementById('econAddMax').value = '22';
+  await ctx.econAddSeat();
+  const posts = ctx.__calls.filter(c => c.method === 'POST' && /economics/.test(c.url));
+  assert.strictEqual(posts.length, 1);
+  assert.deepStrictEqual(posts[0].body, { action: 'addSeat', section: 'Yard', seat: 'Utility 4', maxWage: '22' });
 });
