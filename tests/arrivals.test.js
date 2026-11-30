@@ -272,6 +272,7 @@ function emailDeps(reports = {}) {
     deps: {
       fetchReport: async d => reports[d] || null,
       fetchRoster: async () => ROSTER,
+      fetchRecipients: async () => null,
       hasClaim: async (d, k) => claims.has(d + '|' + k),
       claim: async (d, k) => { const key = d + '|' + k; if (claims.has(key)) return false; claims.add(key); return true; },
       sendEmail: async (to, subject, html) => { sent.push({ to, subject, html }); }
@@ -279,7 +280,7 @@ function emailDeps(reports = {}) {
   };
 }
 const REPORT_1130 = { punches: parseArrivalReport(reportXlsx()).punches, received_at: '2026-11-30T13:45:00Z' };
-const CFG = { sendAfter: '06:00', noReportAfter: '07:00', noReportDays: [1, 2, 3, 4], recipients: ['a@x.com', 'b@x.com'], link: 'https://app' };
+const CFG = { sendAfter: '06:00', noReportAfter: '07:00', noReportDays: [1, 2, 3, 4], defaultRecipients: ['a@x.com', 'b@x.com'], link: 'https://app' };
 
 test('Pacific clock, across daylight saving', () => {
   assert.deepStrictEqual(pacificNow(new Date('2026-11-30T14:00:00Z')), { date: '2026-11-30', minutes: 360 });
@@ -341,4 +342,41 @@ test('the email escapes names', () => {
   const a = classifyArrivals({ report: { punches: [] }, employees: [emp('0300', '<b>Bad</b> Name')], date: '2026-11-30' });
   const { html } = composeArrivalEmail(a);
   assert.ok(!html.includes('<b>Bad</b>') && html.includes('&lt;b&gt;Bad&lt;/b&gt;'));
+});
+
+test('the email goes to the saved list, the default only until one is saved, and nobody when it is empty', async () => {
+  const saved = emailDeps({ '2026-11-30': REPORT_1130 });
+  saved.deps.fetchRecipients = async () => ['tony@x.com'];
+  await runArrivalEmail({ now: new Date('2026-11-30T14:00:00Z'), deps: saved.deps, config: CFG, log: () => {} });
+  assert.strictEqual(saved.sent[0].to, 'tony@x.com');
+
+  const off = emailDeps({ '2026-11-30': REPORT_1130 });
+  off.deps.fetchRecipients = async () => [];
+  const r = await runArrivalEmail({ now: new Date('2026-11-30T14:00:00Z'), deps: off.deps, config: CFG, log: () => {} });
+  assert.strictEqual(r.status, 'no_recipients');
+  assert.strictEqual(off.sent.length, 0);
+
+  const { EMAIL_CONFIG } = require('../netlify/functions/arrival-email-lib');
+  assert.deepStrictEqual(EMAIL_CONFIG.defaultRecipients, ['tony.griffith@sequoiafp.com', 'cyle.coburn@sequoiafp.com']);
+});
+
+test('recipients are edited through the API, validated, and shown with the view', async () => {
+  let stored = null;
+  const db = { ...apiDb(memoryDb()),
+    fetchArrivalEmailRecipients: async () => stored,
+    saveArrivalEmailRecipients: async (l) => { stored = l; return l; } };
+  const view = JSON.parse((await handle({ httpMethod: 'GET', queryStringParameters: {} }, { db })).body);
+  assert.deepStrictEqual(view.emailRecipients, { list: ['tony.griffith@sequoiafp.com', 'cyle.coburn@sequoiafp.com'], isDefault: true });
+
+  const post = r => handle({ httpMethod: 'POST', body: JSON.stringify({ action: 'setRecipients', recipients: r }) }, { db, session: { email: 'p@x' } });
+  const okRes = JSON.parse((await post([' Tony.Griffith@sequoiafp.com ', 'tony.griffith@sequoiafp.com', 'new.lead@sequoiafp.com'])).body);
+  assert.deepStrictEqual(stored, ['tony.griffith@sequoiafp.com', 'new.lead@sequoiafp.com']);
+  assert.strictEqual(okRes.emailRecipients.isDefault, false);
+
+  const bad = await post(['not an address']);
+  assert.strictEqual(bad.statusCode, 400);
+  assert.deepStrictEqual(stored, ['tony.griffith@sequoiafp.com', 'new.lead@sequoiafp.com'], 'a bad list saves nothing');
+
+  await post([]);
+  assert.deepStrictEqual(stored, [], 'an empty list is allowed and turns the email off');
 });
