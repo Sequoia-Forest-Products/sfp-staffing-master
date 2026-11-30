@@ -48,7 +48,10 @@
 // refused: they are unrelated facts and one response cannot report both
 // honestly.
 //
-// NO CREATE, NO DELETE. Adding or removing a seat changes the size of the plan.
+// NO BULK CREATE, NO BULK DELETE. Adding or removing a seat changes the size of
+// the plan, so it is ONE seat per request, through economics_add_seat /
+// economics_remove_seat (see seatSizeChange below and SCHEMA_ECONOMICS_SEATS.sql).
+// Until 2026-11-30 it could not be done from the app at all.
 //
 // ------------------------------------------------------------------------
 // A SEAT POINTS AT A PERSON, NOT AT A STRING
@@ -254,6 +257,65 @@ function shapeSeat(row, byId, hasKey) {
   return seat;
 }
 
+// ------------------------------------------------------------------------
+// ADDING AND REMOVING SEATS — one at a time, through SQL functions
+// ------------------------------------------------------------------------
+//
+// Added 2026-11-30, when the plan could only grow by writing SQL and new hires
+// sat under "Not in any seat" indefinitely. The shape of the original rule is
+// kept: the unit of change is ONE seat, nothing replaces the table, and every
+// change leaves an economics_history row (field 'seat'). The renumbering that
+// an insert or delete implies happens inside economics_add_seat /
+// economics_remove_seat, in one transaction, so the plan is never left half
+// renumbered. A seat with somebody in it cannot be removed — vacate it first,
+// which is its own recorded change.
+const MAX_TITLE = 80;
+
+async function seatSizeChange(body, session, { headers, fail }) {
+  const done = (payload) => ({ statusCode: 200, headers, body: JSON.stringify({ ok: true, ...payload }) });
+  const rpcFail = (err) => {
+    const m = String((err && err.message) || '');
+    const said = /economics_(add|remove)_seat: ([^"\n]+)/.exec(m);
+    if (said) return fail(400, said[2].trim());
+    if (/PGRST202|Could not find the function/i.test(m)) {
+      return fail(503, 'Adding and removing seats needs SCHEMA_ECONOMICS_SEATS.sql, which has not been run.');
+    }
+    throw err;
+  };
+
+  if (body.action === 'addSeat') {
+    const section = textOf(body.section);
+    const seat = textOf(body.seat);
+    if (!section || !seat) return fail(400, 'A new seat needs a section and a title.');
+    if (section.length > MAX_TITLE || seat.length > MAX_TITLE) return fail(400, `Keep the section and title under ${MAX_TITLE} characters.`);
+    let maxWage = null;
+    const raw = String(body.maxWage == null ? '' : body.maxWage).replace(/[$,\s]/g, '');
+    if (raw !== '') {
+      const n = Number(raw);
+      if (!isFinite(n) || n < 0) return fail(400, `"${String(body.maxWage).trim()}" is not a position rate`);
+      if (n > MAX_CEILING) return fail(400, `${n} is too high to be an hourly position rate`);
+      maxWage = Math.round(n * 100) / 100;
+    }
+    try {
+      const { rows } = await payrollDb.request('POST', 'rpc/economics_add_seat', {
+        body: { p_section: section, p_seat: seat, p_max_wage: maxWage, p_changed_by: session.email }
+      });
+      const row = Array.isArray(rows) ? rows[0] : rows;
+      return done({ seat: shapeSeat(row || {}, new Map(), true) });
+    } catch (err) { return rpcFail(err); }
+  }
+
+  const id = textOf(body.id);
+  if (!UUID_RE.test(id)) return fail(400, 'id must be the seat\'s UUID.');
+  try {
+    const { rows } = await payrollDb.request('POST', 'rpc/economics_remove_seat', {
+      body: { p_id: id, p_changed_by: session.email }
+    });
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    return done({ removed: { id, num: row && row.num, section: row && row.section, seat: row && row.seat } });
+  } catch (err) { return rpcFail(err); }
+}
+
 exports.handler = async (event) => {
   const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
   const fail = (statusCode, error, extra = {}) =>
@@ -263,6 +325,19 @@ exports.handler = async (event) => {
   if (!session) return fail(401, 'Unauthorized');
 
   const method = event.httpMethod;
+  // POST adds or removes ONE seat (SCHEMA_ECONOMICS_SEATS.sql, 2026-11-30).
+  // Anything else on POST — a bulk replace above all — is still a 405, so the
+  // "no method replaces the table" guarantee above holds.
+  if (method === 'POST') {
+    let pbody;
+    try { pbody = JSON.parse(event.body || '{}'); } catch { return fail(400, 'Body is not valid JSON'); }
+    if (pbody && (pbody.action === 'addSeat' || pbody.action === 'removeSeat')) {
+      return seatSizeChange(pbody, session, { headers, fail });
+    }
+    return fail(405, 'Method not allowed', {
+      detail: 'POST takes one seat at a time: {action:"addSeat", section, seat, maxWage} or {action:"removeSeat", id}.'
+    });
+  }
   if (method !== 'GET' && method !== 'PATCH') return fail(405, 'Method not allowed');
 
   try {
@@ -365,8 +440,8 @@ exports.handler = async (event) => {
           ? 'A seat points at an employee id, not at a name — that is what stops a rename ' +
             'orphaning it. Send employeeId.'
           : 'Only the assigned person and the position rate can be changed here. The seat ' +
-            'number, section and title are the plan itself — changing those resizes the plan ' +
-            'and is done in the database.'
+            'number, section and title are the plan itself. To change the plan\'s size, add or ' +
+            'remove a seat (POST {action:"addSeat"} / {action:"removeSeat"}), one at a time.'
       });
     }
 

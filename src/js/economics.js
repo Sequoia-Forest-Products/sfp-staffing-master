@@ -108,9 +108,20 @@ function econDollarPerM(wage){
 // The crew totals the stat cards show: the wage pool, and the crew's fully
 // burdened $/M — the sum of every priced seat's $/M. ONE function for current
 // and scenario: the scenario is this called with overrides.
+// A seat still pointing at somebody who has LEFT (status not Active). It is a
+// vacancy in all but name: their wage is not a cost the mill is paying, so it is
+// left out of the crew totals and the seat counts as vacant until it is
+// reassigned. (Shaun Lindberg, Abel DeLeon and Miguel Acevedo held three seats
+// this way into November 2026, which is why the plan read "0 vacant" while three
+// new hires sat under "Not in any seat".)
+function econDeparted(p){
+  return !!(p&&p.employeeId&&p.occupantStatus&&String(p.occupantStatus)!=='Active');
+}
+
 function econCrew(overrides){
   let totalWage=0, totalDpm=0, priced=0;
   for(const p of econRows()){
+    if(econDeparted(p)) continue;
     const w=econWageFor(p.employeeId, overrides);
     if(w==null) continue;
     priced++; totalWage+=w;
@@ -291,6 +302,42 @@ async function econAssign(seatId, employeeId){
 //
 // The DRAFT is held per seat in state.econMaxDrafts so a re-render mid-edit
 // cannot swallow what was typed, and is cleared once the server answers.
+
+// ---- adding and removing seats (one at a time; see SCHEMA_ECONOMICS_SEATS.sql)
+
+async function econSeatPost(payload, okMsg){
+  state.econBusy=true; render();
+  try{
+    const res=await fetch('/api/economics',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    let json=null; try{json=await res.json();}catch(e){}
+    if(!res.ok||!json||json.ok===false) throw new Error((json&&json.error)||('Request failed ('+res.status+')'));
+    toast(okMsg,'success');
+    state.econBusy=false;
+    await loadEconomics();
+    return true;
+  }catch(err){
+    toast(err.message,'error');
+    state.econBusy=false; render();
+    return false;
+  }
+}
+
+async function econAddSeat(){
+  const secSel=document.getElementById('econAddSection');
+  const section=secSel&&secSel.value==='__new'
+    ? String((document.getElementById('econAddNewSection')||{}).value||'').trim()
+    : String(secSel&&secSel.value||'').trim();
+  const seat=String((document.getElementById('econAddSeat')||{}).value||'').trim();
+  const maxWage=String((document.getElementById('econAddMax')||{}).value||'').trim();
+  if(!section){toast('Pick a section, or name the new one','error');return;}
+  if(!seat){toast('Give the seat a title','error');return;}
+  await econSeatPost({action:'addSeat',section,seat,maxWage},`Seat "${seat}" added to ${section}`);
+}
+
+async function econRemoveSeat(id, title){
+  if(!confirm(`Remove the vacant seat "${title}" from the plan?`)) return;
+  await econSeatPost({action:'removeSeat',id},`Seat "${title}" removed`);
+}
 
 function econMaxDraft(p){
   const d=state.econMaxDrafts||{};
@@ -493,7 +540,10 @@ function renderEconomics(){
   const dupes=new Set(Object.keys(count).filter(k=>count[k]>1));
 
   const assigned=new Set(rows.map(p=>String(p.employeeId)).filter(x=>x!=='null'&&x!==''));
-  const unassigned=eligible.filter(e=>!assigned.has(String(e.id)));
+  // Mill crew only. The plan is the Manufacturing crew; an hourly person in the
+  // office (Accounting, cost class SG&A) is not a seat the plan is missing.
+  const unassigned=eligible.filter(e=>!assigned.has(String(e.id))&&e.costClass==='Manufacturing');
+  const departed=rows.filter(econDeparted);
 
   // A seat whose occupant is not linked to anybody on the roster. Post-migration
   // that means the backfill could not match the recorded name — the rows section
@@ -580,7 +630,8 @@ function renderEconomics(){
 
     return `<div class="econ-row${scen?' econ-row-scn':''}${edited?' econ-scn-edited':''}"${isDupe?' style="border-color:#e67e22;background:rgba(230,126,34,.06)"':''}>
       <div class="econ-num">${esc(String(p.num==null?'':p.num))}</div>
-      <div class="econ-seat">${esc(p.seat||'')}</div>
+      <div class="econ-seat"><span>${esc(p.seat||'')}</span>${(!p.employeeId&&!p.unlinked)
+        ? ` <button class="econ-rm" title="Remove this vacant seat from the plan" ${state.econBusy?'disabled':''} onclick="econRemoveSeat('${jsStr(p.id)}','${jsStr(p.seat||'')}')">remove</button>`:''}</div>
       <div class="econ-name">
         <select class="econ-select${isDupe?' econ-select-dupe':''}"
           ${state.econBusy||!state.econAssignable?'disabled':''}
@@ -591,6 +642,7 @@ function renderEconomics(){
           ${eligible.map(e=>`<option value="${esc(String(e.id))}"${String(p.employeeId)===String(e.id)?' selected':''}>${esc(e.name)}</option>`).join('')}
         </select>${
         isDupe?'<span class="econ-flag">⚠ in two seats</span>':''}${
+        econDeparted(p)?'<span class="econ-flag" title="No longer active: counted as vacant and left out of the crew cost">left — vacant</span>':''}${
         edited?'<span class="econ-scn-tag" title="Scenario rate differs from the rate on file">edited</span>':''}</div>
       <div class="econ-fig">${wage==null?'—':esc(fmt$(wage))}${
         priced.source==='salary'
@@ -661,6 +713,10 @@ function renderEconomics(){
     .econ-scn-figs .stat-value{font-size:28px}
     .econ-scn-only{font-size:11px;font-weight:700;color:var(--brick);background:#fce8e8;border-radius:10px;padding:3px 10px}
     .econ-ctrls{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:14px 0;padding:10px 14px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;font-size:12px}
+    .econ-rm{font-family:var(--font);font-size:10px;color:var(--muted);background:none;border:1px solid var(--border);border-radius:8px;padding:0 6px;margin-left:4px;cursor:pointer}
+    .econ-rm:hover:not(:disabled){color:#c0392b;border-color:#c0392b}
+    .econ-add{margin-top:22px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:18px}
+    .econ-addin{font-family:var(--font);font-size:12px;border:1px solid var(--border);border-radius:4px;padding:5px 8px;background:var(--surface);color:var(--text);flex:1 1 180px;min-width:0}
     .econ-ctrls input{width:70px;font-family:var(--font);font-size:12px;border:1px solid var(--border);border-radius:4px;padding:3px 7px}
   </style>
 
@@ -685,7 +741,7 @@ function renderEconomics(){
 
     <div class="stat-row">
       <div class="stat-card"><div class="stat-label">Seats</div><div class="stat-value">${rows.length}</div>
-        <div class="stat-sub">${rows.filter(p=>!p.name).length} vacant</div></div>
+        <div class="stat-sub">${rows.filter(p=>!p.name||econDeparted(p)).length} vacant</div></div>
       <div class="stat-card"><div class="stat-label">Wage pool</div><div class="stat-value">${esc(fmt$(totalWage))}<span style="font-size:13px">/hr</span></div>
         <div class="stat-sub">${priced} of ${rows.length} seats priced</div></div>
       <div class="stat-card"><div class="stat-label">Burdened</div><div class="stat-value">${esc(fmt$(totalDpm))}<span style="font-size:13px">/M</span></div></div>
@@ -699,6 +755,9 @@ function renderEconomics(){
     ${unknown.length?`<div class="cost-note" style="border-color:#e67e22"><strong>⚠ ${unknown.length} ${unknown.length===1?'seat names somebody':'seats name people'} not on the active hourly roster:</strong>
       ${esc(unknown.map(p=>`${p.seat} → ${p.name}`).join('; '))}. They have left, changed pay type, or are spelled differently here.</div>`:''}
 
+    ${departed.length?`<div class="cost-note" style="border-color:#e67e22"><strong>⚠ ${departed.length} ${departed.length===1?'seat is':'seats are'} still held by somebody no longer active:</strong>
+      ${esc(departed.map(p=>`${p.seat} → ${p.name}`).join('; '))}. ${departed.length===1?'It counts':'They count'} as vacant and ${departed.length===1?'is':'are'} left out of the crew cost until reassigned.</div>`:''}
+
     <div class="econ-row econ-head${scen?' econ-row-scn':''}" style="margin-top:16px">
       <div>#</div><div>Seat</div><div>Assigned</div>
       <div class="econ-fig">Current Rate</div><div class="econ-fig">$/M</div>
@@ -711,10 +770,28 @@ function renderEconomics(){
           + rows.filter(p=>p.section===sec).map(seatRow).join('')).join('')
       : `<div style="font-size:13px;color:var(--muted);padding:16px;background:var(--surface2);border-radius:4px;text-align:center;margin-top:8px">The staffing plan has no seats in it.</div>`}
 
+    <div class="econ-add">
+      <div style="font-size:14px;font-weight:700;margin-bottom:4px">Add a seat</div>
+      <div style="font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:10px">
+        Adds one seat at the end of its section; assign somebody to it with the dropdown afterwards.
+        A vacant seat can be removed with its <i>remove</i> button. Both are recorded in the seat history.
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select id="econAddSection" class="econ-addin" style="flex:0 1 200px" onchange="document.getElementById('econAddNewSection').style.display=this.value==='__new'?'':'none'">
+          ${sections.filter(Boolean).map(sec=>`<option value="${esc(sec)}">${esc(sec)}</option>`).join('')}
+          <option value="__new">New section…</option>
+        </select>
+        <input id="econAddNewSection" class="econ-addin" placeholder="New section name" style="display:none">
+        <input id="econAddSeat" class="econ-addin" placeholder="Seat title, e.g. GC2 FT Puller 4">
+        <input id="econAddMax" class="econ-addin" inputmode="decimal" placeholder="Position rate" style="width:110px">
+        <button class="btn btn-sm btn-primary" ${state.econBusy?'disabled':''} onclick="econAddSeat()">Add seat</button>
+      </div>
+    </div>
+
     <div style="margin-top:22px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:18px">
       <div style="font-size:14px;font-weight:700;margin-bottom:4px">Not in any seat</div>
       <div style="font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:12px">
-        Active hourly employees the plan has no seat for. Not necessarily wrong — the plan can lag a
+        Active hourly mill-crew (Manufacturing) employees the plan has no seat for. Not necessarily wrong — the plan can lag a
         hire — but each one is somebody whose cost is real and unbudgeted.
       </div>
       ${unassigned.length
