@@ -259,3 +259,86 @@ test('the Arrivals tab is in the page manifest and the schedule', () => {
   const toml = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'netlify.toml'), 'utf8');
   assert.match(toml, /\[functions\."arrival-ingest"\]\s*\n\s*schedule = "\*\/10 13-16 \* \* \*"/);
 });
+
+// ---- the 6 AM email ----
+
+const { runArrivalEmail, composeArrivalEmail, pacificNow } = require('../netlify/functions/arrival-email-lib');
+
+function emailDeps(reports = {}) {
+  const claims = new Set();
+  const sent = [];
+  return {
+    claims, sent,
+    deps: {
+      fetchReport: async d => reports[d] || null,
+      fetchRoster: async () => ROSTER,
+      hasClaim: async (d, k) => claims.has(d + '|' + k),
+      claim: async (d, k) => { const key = d + '|' + k; if (claims.has(key)) return false; claims.add(key); return true; },
+      sendEmail: async (to, subject, html) => { sent.push({ to, subject, html }); }
+    }
+  };
+}
+const REPORT_1130 = { punches: parseArrivalReport(reportXlsx()).punches, received_at: '2026-11-30T13:45:00Z' };
+const CFG = { sendAfter: '06:00', noReportAfter: '07:00', noReportDays: [1, 2, 3, 4], recipients: ['a@x.com', 'b@x.com'], link: 'https://app' };
+
+test('Pacific clock, across daylight saving', () => {
+  assert.deepStrictEqual(pacificNow(new Date('2026-11-30T14:00:00Z')), { date: '2026-11-30', minutes: 360 });
+  assert.deepStrictEqual(pacificNow(new Date('2026-07-06T13:00:00Z')), { date: '2026-07-06', minutes: 360 });
+});
+
+test('nothing goes out before 6:00 AM Pacific', async () => {
+  const e = emailDeps({ '2026-11-30': REPORT_1130 });
+  const r = await runArrivalEmail({ now: new Date('2026-11-30T13:50:00Z'), deps: e.deps, config: CFG, log: () => {} });
+  assert.strictEqual(r.status, 'too_early');
+  assert.strictEqual(e.sent.length, 0);
+});
+
+test('at 6:00 with the report in, one email to everyone, once a day', async () => {
+  const e = emailDeps({ '2026-11-30': REPORT_1130 });
+  const r = await runArrivalEmail({ now: new Date('2026-11-30T14:00:00Z'), deps: e.deps, config: CFG, log: () => {} });
+  assert.strictEqual(r.status, 'sent');
+  assert.strictEqual(e.sent.length, 1);
+  assert.strictEqual(e.sent[0].to, 'a@x.com, b@x.com');
+  assert.match(e.sent[0].subject, /Monday, Nov 30: 2 missing, 1 late \(6 clocked in\)/);
+  assert.match(e.sent[0].html, /Eve Nakamura/);
+  assert.match(e.sent[0].html, /14 min/);
+  assert.match(e.sent[0].html, /Not due yet/);
+  // The next run, ten minutes later, sends nothing.
+  const again = await runArrivalEmail({ now: new Date('2026-11-30T14:10:00Z'), deps: e.deps, config: CFG, log: () => {} });
+  assert.strictEqual(again.status, 'already_sent');
+  assert.strictEqual(e.sent.length, 1);
+});
+
+test('a report that lands after 6:00 is sent on the next run', async () => {
+  const reports = {};
+  const e = emailDeps(reports);
+  assert.strictEqual((await runArrivalEmail({ now: new Date('2026-11-30T14:00:00Z'), deps: e.deps, config: CFG, log: () => {} })).status, 'waiting');
+  reports['2026-11-30'] = REPORT_1130;
+  assert.strictEqual((await runArrivalEmail({ now: new Date('2026-11-30T14:20:00Z'), deps: e.deps, config: CFG, log: () => {} })).status, 'sent');
+});
+
+test('no report by 7:00 on a mill day: one notice, then the summary if it turns up', async () => {
+  const reports = {};
+  const e = emailDeps(reports);
+  const at7 = await runArrivalEmail({ now: new Date('2026-11-30T15:00:00Z'), deps: e.deps, config: CFG, log: () => {} });
+  assert.strictEqual(at7.status, 'sent_no_report');
+  assert.match(e.sent[0].subject, /no arrival report received yet/);
+  assert.strictEqual((await runArrivalEmail({ now: new Date('2026-11-30T15:10:00Z'), deps: e.deps, config: CFG, log: () => {} })).status, 'waiting');
+  reports['2026-11-30'] = REPORT_1130;
+  assert.strictEqual((await runArrivalEmail({ now: new Date('2026-11-30T15:20:00Z'), deps: e.deps, config: CFG, log: () => {} })).status, 'sent');
+  assert.strictEqual(e.sent.length, 2);
+});
+
+test('no "no report" notice on a Friday, or before the email import is set up', async () => {
+  const fri = emailDeps();
+  assert.strictEqual((await runArrivalEmail({ now: new Date('2026-12-04T15:30:00Z'), deps: fri.deps, config: CFG, log: () => {} })).status, 'waiting');
+  const notSetUp = emailDeps();
+  assert.strictEqual((await runArrivalEmail({ now: new Date('2026-11-30T15:30:00Z'), deps: notSetUp.deps, config: CFG, importConfigured: false, log: () => {} })).status, 'waiting');
+  assert.strictEqual(fri.sent.length + notSetUp.sent.length, 0);
+});
+
+test('the email escapes names', () => {
+  const a = classifyArrivals({ report: { punches: [] }, employees: [emp('0300', '<b>Bad</b> Name')], date: '2026-11-30' });
+  const { html } = composeArrivalEmail(a);
+  assert.ok(!html.includes('<b>Bad</b>') && html.includes('&lt;b&gt;Bad&lt;/b&gt;'));
+});
