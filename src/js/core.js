@@ -840,6 +840,7 @@ function switchTab(tab,el){
   // Re-evaluates on open, so what the tab shows is the state of the data now
   // rather than as of the last hourly run.
   if(tab==='alerts') loadAlerts(true);
+  if(tab==='arrivals') loadArrivals();
 }
 
 function render(){
@@ -862,6 +863,7 @@ function render(){
   else if(state.tab==='settings')el.innerHTML=renderSettingsTab();
   else if(state.tab==='timeclock')el.innerHTML=renderTimeclock();
   else if(state.tab==='alerts')el.innerHTML=renderAlertsTab();
+  else if(state.tab==='arrivals')el.innerHTML=renderArrivalsTab();
   // ANY OTHER KEY BOUNCES, rather than leaving the tab content as it was with
   // nothing explaining why. 'overhead' is the one that exists: it was a tab
   // until 2026-09-14 and a session open across that deploy — or a hand-typed
