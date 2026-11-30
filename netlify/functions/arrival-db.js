@@ -43,7 +43,29 @@ async function upsertArrivalReport(row) {
   return r[0] || null;
 }
 
+// The 6 AM email's once-a-day claim (arrival_email_sends). True when this call
+// took the claim; false when another run already had it (409 on the key).
+async function claimArrivalEmail(date, kind, recipients) {
+  try {
+    await request('POST', 'arrival_email_sends', {
+      body: [{ send_date: date, kind, recipients: (recipients || []).join(', ') }],
+      headers: { Prefer: 'return=minimal' }
+    });
+    return true;
+  } catch (err) {
+    if (/\b409\b|23505|duplicate key/.test(String(err && err.message))) return false;
+    throw err;
+  }
+}
+
+async function hasArrivalEmailClaim(date, kind) {
+  const r = await rows('GET', `arrival_email_sends?send_date=eq.${enc(date)}&kind=eq.${enc(kind)}&select=send_date`);
+  return r.length > 0;
+}
+
 module.exports = {
+  claimArrivalEmail,
+  hasArrivalEmailClaim,
   ROSTER_COLUMNS,
   fetchArrivalRoster,
   fetchArrivalReport,

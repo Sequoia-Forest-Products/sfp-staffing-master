@@ -100,12 +100,28 @@ async function runArrivalIngest({ now = new Date(), deps = {}, config = ARRIVAL_
 
 exports.runArrivalIngest = runArrivalIngest;
 
+// The ingest, then the 6 AM email (arrival-email-lib.js). The email runs even
+// when the ingest fails or is not set up yet — a report uploaded by hand still
+// gets its summary sent — and a failure in either is a 500 so it shows in
+// Netlify rather than as a quiet morning.
 exports.handler = async () => {
+  const out = {};
+  let failed = false;
   try {
-    const result = await runArrivalIngest();
-    return { statusCode: 200, body: JSON.stringify(result) };
+    out.ingest = await runArrivalIngest();
   } catch (err) {
     console.error('Arrival ingest error:', err.message);
-    return { statusCode: 500, body: JSON.stringify({ error: err.message }) };
+    out.ingest = { error: err.message };
+    failed = true;
   }
+  try {
+    out.email = await require('./arrival-email-lib').runArrivalEmail({
+      importConfigured: !!(out.ingest && out.ingest.status === 'ok')
+    });
+  } catch (err) {
+    console.error('Arrival email error:', err.message);
+    out.email = { error: err.message };
+    failed = true;
+  }
+  return { statusCode: failed ? 500 : 200, body: JSON.stringify(out) };
 };
