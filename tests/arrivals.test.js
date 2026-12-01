@@ -380,3 +380,44 @@ test('recipients are edited through the API, validated, and shown with the view'
   await post([]);
   assert.deepStrictEqual(stored, [], 'an empty list is allowed and turns the email off');
 });
+
+// ---- a failing import raises one alert, and the next good run resolves it ----
+
+const { recordImportHealth, describeError } = require('../netlify/functions/arrival-ingest');
+
+function alertsDb() {
+  const rows = [];
+  let n = 0;
+  return {
+    rows,
+    request: async (method, path, opts = {}) => {
+      if (method === 'GET') return { rows: rows.filter(r => ['open', 'acknowledged'].includes(r.status)) };
+      if (method === 'POST') { for (const b of opts.body) rows.push({ id: 'a' + (++n), ...b }); return { rows: [] }; }
+      const id = /id=eq\.([^&]+)/.exec(path)[1];
+      Object.assign(rows.find(r => r.id === id), opts.body);
+      return { rows: [] };
+    }
+  };
+}
+
+test('a failed run opens one alert with the error; later failures update it; a good run resolves it', async () => {
+  const db = alertsDb();
+  await recordImportHealth(false, { message: 'Command failed', responseText: 'Invalid credentials', authenticationFailed: true },
+    { request: db.request, now: new Date('2026-12-01T13:40:00Z') });
+  await recordImportHealth(false, { message: 'Command failed' }, { request: db.request, now: new Date('2026-12-01T13:50:00Z') });
+  assert.strictEqual(db.rows.length, 1);
+  assert.strictEqual(db.rows[0].type, 'arrival_import_failed');
+  assert.strictEqual(db.rows[0].details.failures, 2);
+  assert.strictEqual(db.rows[0].details.firstFailedAt, '2026-12-01T13:40:00.000Z');
+  await recordImportHealth(true, null, { request: db.request, now: new Date('2026-12-01T14:00:00Z') });
+  assert.strictEqual(db.rows[0].status, 'resolved');
+  assert.match(describeError({ message: 'Command failed', responseText: 'Invalid credentials', authenticationFailed: true }),
+    /Command failed — Invalid credentials — authentication failed/);
+});
+
+test('the hourly alert evaluator leaves the arrivals import alert alone', () => {
+  const { EVALUATED_TYPES, planAlertChanges } = require('../netlify/functions/alerts-lib');
+  assert.ok(!EVALUATED_TYPES.includes('arrival_import_failed'));
+  const plan = planAlertChanges({ conditions: [], liveAlerts: [{ id: 'x', type: 'arrival_import_failed', alert_key: 'arrival_import_failed', details: {} }] });
+  assert.deepStrictEqual(plan.resolve, []);
+});
