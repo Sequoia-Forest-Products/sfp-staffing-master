@@ -38,7 +38,10 @@ const TYPES = {
   // Manual uploads (2026-11-24). These replace the two email-arrival alerts.
   daily_upload_missing:  { label: 'Daily upload missing',  severity: 'critical' },
   weekly_upload_missing: { label: 'Weekly upload missing', severity: 'critical' },
-  weekly_unreconciled:   { label: 'Week not reconciled',   severity: 'warning'  }
+  weekly_unreconciled:   { label: 'Week not reconciled',   severity: 'warning'  },
+  // Raised and resolved by arrival-ingest.js itself (2026-12-01), not by the
+  // evaluator: the import is the only thing that knows it failed, and why.
+  arrival_import_failed: { label: 'Arrivals import failing', severity: 'critical' }
 };
 
 // The email-arrival alerts. The email import is off, so nothing raises these
@@ -47,7 +50,10 @@ const RETIRED_TYPES = ['daily_file_missing', 'weekly_file_missing'];
 const RETIRED_REASON = 'email import switched off — replaced by manual upload alerts';
 
 // Types the evaluator owns: it may open AND auto-resolve these.
-const EVALUATED_TYPES = Object.keys(TYPES).filter(t => t !== 'weekly_variance');
+// weekly_variance and arrival_import_failed are raised by the code that knows,
+// and left alone here — the evaluator would otherwise resolve them every hour.
+const SELF_MANAGED_TYPES = ['weekly_variance', 'arrival_import_failed'];
+const EVALUATED_TYPES = Object.keys(TYPES).filter(t => !SELF_MANAGED_TYPES.includes(t));
 
 const round2 = n => Math.round((Number(n) || 0) * 100) / 100;
 const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };

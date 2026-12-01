@@ -99,6 +99,44 @@ async function runArrivalIngest({ now = new Date(), deps = {}, config = ARRIVAL_
 }
 
 exports.runArrivalIngest = runArrivalIngest;
+exports.recordImportHealth = recordImportHealth;
+exports.describeError = describeError;
+
+// A failing import says so where people look: one open 'arrival_import_failed'
+// alert on the Alerts tab, carrying the error text, updated on each failed run
+// and resolved by the next run that works. Added 2026-12-01, after the first
+// automatic morning failed twelve times with nothing but a bare 500 in Netlify.
+function describeError(err) {
+  const parts = [err && err.message];
+  if (err && err.responseText && !String(err.message).includes(err.responseText)) parts.push(err.responseText);
+  if (err && err.authenticationFailed) parts.push('authentication failed');
+  if (err && err.code) parts.push(`code ${err.code}`);
+  return parts.filter(Boolean).join(' — ').slice(0, 500) || 'unknown error';
+}
+
+async function recordImportHealth(ok, err, { request = require('./payroll-db').request, now = new Date() } = {}) {
+  const open = (await request('GET',
+    "alerts?type=eq.arrival_import_failed&status=in.(open,acknowledged)&select=id,details")).rows || [];
+  const at = now.toISOString();
+  if (ok) {
+    for (const a of open) {
+      await request('PATCH', `alerts?id=eq.${a.id}`, {
+        body: { status: 'resolved', resolved_at: at, resolved_reason: 'the arrivals import ran', updated_at: at } });
+    }
+    return;
+  }
+  const error = describeError(err);
+  if (open.length) {
+    const d = open[0].details || {};
+    await request('PATCH', `alerts?id=eq.${open[0].id}`, {
+      body: { details: { ...d, error, lastFailedAt: at, failures: (Number(d.failures) || 1) + 1 }, updated_at: at } });
+  } else {
+    await request('POST', 'alerts', { body: [{
+      type: 'arrival_import_failed', alert_key: 'arrival_import_failed', severity: 'critical', status: 'open',
+      title: 'The morning arrivals import is failing',
+      details: { error, firstFailedAt: at, lastFailedAt: at, failures: 1 } }] });
+  }
+}
 
 // The ingest, then the 6 AM email (arrival-email-lib.js). The email runs even
 // when the ingest fails or is not set up yet — a report uploaded by hand still
@@ -110,9 +148,14 @@ exports.handler = async () => {
   try {
     out.ingest = await runArrivalIngest();
   } catch (err) {
-    console.error('Arrival ingest error:', err.message);
-    out.ingest = { error: err.message };
+    console.error('Arrival ingest error:', describeError(err));
+    out.ingest = { error: describeError(err) };
     failed = true;
+  }
+  try {
+    await recordImportHealth(!failed, failed ? { message: out.ingest.error } : null);
+  } catch (err) {
+    console.error('Arrival import health alert error:', err.message);
   }
   try {
     out.email = await require('./arrival-email-lib').runArrivalEmail({
