@@ -228,3 +228,54 @@ test('a skipped download is never reported as an empty attachment', async () => 
   assert.match(item.error, /not downloaded/);
   assert.match(item.error, /next run will import it/);
 });
+
+// ---------------------------------------------------------------------------
+// A caller's own attachment name (the EE Arrival Report, 2026-12-01)
+// ---------------------------------------------------------------------------
+
+function fakeImapOneAttachment(filename, type, downloads, label) {
+  return class FakeImapFlow {
+    async connect() {}
+    async logout() {}
+    close() {}
+    async list() { return [{ path: label }]; }
+    async getMailboxLock() { return { release() {} }; }
+    async mailboxOpen() { this.mailbox = { path: label }; return this.mailbox; }
+    async *fetch() {
+      yield {
+        uid: 7,
+        envelope: { messageId: '<arr@centralservers.com>', subject: 'Your Report EE Arrival Report is ready',
+          from: [{ address: 'no-reply@centralservers.com' }] },
+        internalDate: new Date('2026-12-01T13:45:11Z'),
+        bodyStructure: { childNodes: [
+          { part: '1', type: 'text/html' },
+          { part: '2', type, dispositionParameters: { filename }, parameters: { name: filename } }
+        ] }
+      };
+    }
+    async download(uid, part) {
+      downloads.push({ uid, part });
+      return { content: Readable.from([Buffer.from('PK arrival bytes')]) };
+    }
+  };
+}
+
+test('an application/ms-excel attachment is downloaded when the caller names it', async () => {
+  const opts = (downloads, extra) => Object.assign({
+    label: 'arrival import', sinceDate: '2026-11-28', host: 'imap.test', user: 'info@sequoiafp.com', password: 'x',
+    imapFlow: fakeImapOneAttachment('EE Arrival Report.xlsx', 'application/ms-excel', downloads, 'arrival import'),
+    log: () => {}
+  }, extra);
+
+  // Without the name it is neither "Work Summary Payroll.xlsx" nor typed as
+  // xlsx, so it is passed over — what happened on 12/1.
+  const before = [];
+  const missed = await fetchLabeledMessages(opts(before));
+  assert.strictEqual(before.length, 0);
+  assert.strictEqual(missed[0].attachments[0].content, null);
+
+  const after = [];
+  const found = await fetchLabeledMessages(opts(after, { attachmentName: 'EE Arrival Report.xlsx' }));
+  assert.strictEqual(after.length, 1);
+  assert.ok(Buffer.isBuffer(found[0].attachments[0].content));
+});

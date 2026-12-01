@@ -38,7 +38,8 @@ async function runArrivalIngest({ now = new Date(), deps = {}, config = ARRIVAL_
 
   let messages;
   try {
-    messages = await d.fetchMessages({ label: config.label, sinceDate: since, alreadyProcessed: d.knownIds, log });
+    messages = await d.fetchMessages({ label: config.label, sinceDate: since, alreadyProcessed: d.knownIds,
+      attachmentName: config.attachmentName, log });
   } catch (err) {
     if (err && err.mailboxes) {
       log(`Arrivals: the Gmail label ${JSON.stringify(config.label)} does not exist yet — nothing read. ` +
