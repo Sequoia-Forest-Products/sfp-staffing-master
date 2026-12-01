@@ -213,6 +213,8 @@ test('the ingest reads the configured label, with the ledger pre-check', async (
   await runArrivalIngest({ log: () => {}, deps: { ...db, fetchMessages: async (o) => { asked = o; return []; } } });
   assert.strictEqual(asked.label, ARRIVAL_CONFIG.label);
   assert.strictEqual(typeof asked.alreadyProcessed, 'function');
+  // BBSI sends it as application/ms-excel: it is found by name, so the name is passed.
+  assert.strictEqual(asked.attachmentName, 'EE Arrival Report.xlsx');
 });
 
 // ---- API ----

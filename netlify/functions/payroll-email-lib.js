@@ -394,6 +394,10 @@ async function streamToBuffer(stream) {
 // injected fetchMessages can keep returning a plain array.
 async function fetchLabeledMessages({
   label, sinceDate, host, user, password, alreadyProcessed,
+  // The workbook's file name, for a caller whose attachment is not the payroll
+  // file. BBSI sends the EE Arrival Report as application/ms-excel, so without
+  // its name it matched neither test below and was never downloaded (12/1).
+  attachmentName = ATTACHMENT_NAME,
   // The ImapFlow class itself, so a test can substitute a fake client and assert
   // what this function does and does not ask the server for. Nothing in
   // production passes it. It exists because the one thing worth pinning about
@@ -527,7 +531,7 @@ async function fetchLabeledMessages({
         const known = !!d.messageId && skipDownload.has(d.messageId);
         for (const part of d.parts) {
           const looksLikeWorkbook =
-            baseName(part.filename).toLowerCase() === ATTACHMENT_NAME.toLowerCase() ||
+            baseName(part.filename).toLowerCase() === String(attachmentName).toLowerCase() ||
             part.contentType === XLSX_MIME;
 
           if (!looksLikeWorkbook) {
